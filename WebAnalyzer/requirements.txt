@@ -1,12 +1,20 @@
+# Core dependencies (always required)
 requests>=2.31.0
 beautifulsoup4>=4.12.0
-openai>=1.0.0
-anthropic>=0.25.0
 cryptography>=41.0.0
 python-dotenv>=1.0.0
-lxml>=4.9.0
-selenium>=4.15.0
-webdriver-manager>=4.0.0
 validators>=0.22.0
 colorama>=0.4.6
 rich>=13.7.0
+
+# Optional dependencies for different LLM providers
+# Install only what you need:
+
+# For OpenAI support: pip install openai>=1.0.0
+# For Anthropic support: pip install anthropic>=0.25.0
+# For Ollama support: No additional packages needed (uses requests)
+
+# Optional dependencies for enhanced features
+lxml>=4.9.0
+selenium>=4.15.0
+webdriver-manager>=4.0.0

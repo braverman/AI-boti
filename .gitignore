@@ -1,0 +1,5 @@
+WebAnalyzer/.env
+WebAnalyzer/.venv/
+WebAnalyzer/.claude/settings.local.json
+WebAnalyzer/__pycache__/
+WebAnalyzer/reports/

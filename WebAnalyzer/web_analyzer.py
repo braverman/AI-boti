@@ -7,8 +7,7 @@ import os
 from datetime import datetime
 from pathlib import Path
 
-import openai
-import anthropic
+import requests
 from rich.console import Console
 from rich.table import Table
 from rich.panel import Panel
@@ -44,11 +43,24 @@ class WebAnalyzer:
         llm_config = Config.get_llm_config(self.llm_provider)
         
         if self.llm_provider == 'openai':
-            self.llm_client = openai.OpenAI(api_key=llm_config['api_key'])
-            self.model = llm_config['model']
+            try:
+                import openai
+                self.llm_client = openai.OpenAI(api_key=llm_config['api_key'])
+                self.model = llm_config['model']
+            except ImportError:
+                raise ImportError("OpenAI package not found. Install with: pip install openai")
         elif self.llm_provider == 'anthropic':
-            self.llm_client = anthropic.Anthropic(api_key=llm_config['api_key'])
+            try:
+                import anthropic
+                self.llm_client = anthropic.Anthropic(api_key=llm_config['api_key'])
+                self.model = llm_config['model']
+            except ImportError:
+                raise ImportError("Anthropic package not found. Install with: pip install anthropic")
+        elif self.llm_provider == 'ollama':
+            # Ollama uses direct HTTP requests, no specific client needed
+            self.llm_client = None
             self.model = llm_config['model']
+            self.ollama_base_url = llm_config['base_url']
         
         self.llm_config = llm_config
     
@@ -84,9 +96,91 @@ class WebAnalyzer:
                 response = self.llm_client.messages.create(**kwargs)
                 return response
                 
+            elif self.llm_provider == 'ollama':
+                return self._call_ollama(messages, tools)
+                
         except Exception as e:
             self.console.print(f"[red]Error calling LLM: {str(e)}[/red]")
             return None
+    
+    def _call_ollama(self, messages, tools=None):
+        """Make a call to Ollama API"""
+        try:
+            # Convert messages format for Ollama
+            prompt = self._convert_messages_to_ollama_prompt(messages)
+            
+            # Add tools information to prompt if provided
+            if tools:
+                tools_text = "\n\nAvailable tools:\n"
+                for tool in tools:
+                    if isinstance(tool, dict) and 'function' in tool:
+                        tool_info = tool['function']
+                    else:
+                        tool_info = tool
+                    tools_text += f"- {tool_info.get('name', 'unknown')}: {tool_info.get('description', '')}\n"
+                
+                prompt += tools_text
+                prompt += "\n\nIf you need to use a tool, respond with a JSON object containing 'tool_calls' with the tool name and parameters."
+            
+            payload = {
+                "model": self.model,
+                "prompt": prompt,
+                "stream": False,
+                "options": {
+                    "temperature": self.llm_config['temperature'],
+                    "num_predict": self.llm_config['max_tokens']
+                }
+            }
+            
+            response = requests.post(
+                f"{self.ollama_base_url}/api/generate",
+                json=payload,
+                timeout=Config.OLLAMA_TIMEOUT
+            )
+            response.raise_for_status()
+            
+            result = response.json()
+            return self._create_ollama_response_object(result, tools is not None)
+            
+        except Exception as e:
+            self.console.print(f"[red]Error calling Ollama: {str(e)}[/red]")
+            return None
+    
+    def _convert_messages_to_ollama_prompt(self, messages):
+        """Convert OpenAI-style messages to a single prompt for Ollama"""
+        prompt = ""
+        for message in messages:
+            role = message.get('role', '')
+            content = message.get('content', '')
+            
+            if role == 'system':
+                prompt += f"System: {content}\n\n"
+            elif role == 'user':
+                prompt += f"User: {content}\n\n"
+            elif role == 'assistant':
+                prompt += f"Assistant: {content}\n\n"
+        
+        prompt += "Assistant: "
+        return prompt
+    
+    def _create_ollama_response_object(self, result, has_tools):
+        """Create a response object compatible with OpenAI/Anthropic format"""
+        response_text = result.get('response', '')
+        
+        # Simple mock object to match expected interface for text responses
+        class OllamaMessage:
+            def __init__(self, text):
+                self.content = text
+        
+        class OllamaChoice:
+            def __init__(self, message):
+                self.message = message
+        
+        class OllamaResponse:
+            def __init__(self, text):
+                self.choices = [OllamaChoice(OllamaMessage(text))]
+        
+        return OllamaResponse(response_text)
     
     def _execute_diagnostic_tool(self, tool_name, parameters):
         """Execute a diagnostic tool function"""
@@ -102,6 +196,44 @@ class WebAnalyzer:
     def analyze_request(self, user_request, url=None):
         """Analyze user request and determine which tools to use"""
         
+        if self.llm_provider == 'ollama':
+            # For Ollama, use structured text responses instead of function calling
+            system_prompt = """You are a web diagnostics expert assistant. Analyze user requests and decide which diagnostic tools to use.
+
+Available diagnostic tools:
+- measure_page_speed: Check loading speed and performance
+- check_ssl_certificate: Validate SSL certificates and security  
+- validate_html: Check HTML structure and markup quality
+- check_response_headers: Analyze HTTP headers and security
+- analyze_seo_basics: Check SEO optimization elements
+- check_mobile_friendly: Test mobile responsiveness
+- scan_broken_links: Find broken links on the page
+- run_comprehensive_analysis: Run all tests for complete health check
+
+Based on the user's request, respond with EXACTLY this format:
+TOOL_CALL: tool_name
+URL: extracted_url_here
+
+For example:
+TOOL_CALL: run_comprehensive_analysis
+URL: https://example.com
+
+If they ask for a "complete check" or "health check", use run_comprehensive_analysis. For specific issues, use targeted tools."""
+
+            messages = [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": f"Request: {user_request}" + (f"\nURL: {url}" if url else "")}
+            ]
+            
+            response = self._call_llm(messages)
+            
+            if not response:
+                return None, "Failed to get response from LLM"
+            
+            # Parse the structured response
+            return self._parse_ollama_tool_response(response)
+        
+        # For OpenAI/Anthropic, use native function calling
         system_prompt = """You are a web diagnostics expert assistant. Your job is to analyze user requests about website performance, security, SEO, and general health checks, then decide which diagnostic tools to use.
 
 Available diagnostic tools:
@@ -123,10 +255,10 @@ Always extract or ask for the URL if not provided. Respond with tool calls as ne
             {"role": "user", "content": f"Request: {user_request}" + (f"\nURL: {url}" if url else "")}
         ]
         
-        # Convert tools to OpenAI/Anthropic format
+        # Convert tools to appropriate format based on provider
         if self.llm_provider == 'openai':
             formatted_tools = [{"type": "function", "function": tool} for tool in AVAILABLE_TOOLS]
-        else:  # anthropic
+        elif self.llm_provider == 'anthropic':
             formatted_tools = AVAILABLE_TOOLS
         
         response = self._call_llm(messages, tools=formatted_tools)
@@ -136,11 +268,66 @@ Always extract or ask for the URL if not provided. Respond with tool calls as ne
         
         return response, None
     
+    def _parse_ollama_tool_response(self, response):
+        """Parse Ollama's structured text response into tool calls"""
+        try:
+            # Get the response text
+            if hasattr(response, 'choices') and response.choices:
+                response_text = response.choices[0].message.content
+            else:
+                response_text = str(response)
+            
+            self.console.print(f"[dim]LLM Response: {response_text}[/dim]")
+            
+            # Parse the structured response
+            import re
+            
+            tool_match = re.search(r'TOOL_CALL:\s*(\w+)', response_text)
+            url_match = re.search(r'URL:\s*(https?://[^\s\n]+)', response_text)
+            
+            if not tool_match:
+                return None, "LLM did not specify a tool to use"
+            
+            tool_name = tool_match.group(1)
+            
+            if not url_match:
+                return None, "LLM did not specify a URL"
+            
+            url = url_match.group(1)
+            
+            # Create a mock response compatible with the existing processing
+            class MockFunction:
+                def __init__(self, name, params):
+                    self.name = name
+                    import json
+                    self.arguments = json.dumps(params)
+            
+            class MockToolCall:
+                def __init__(self, name, params):
+                    self.function = MockFunction(name, params)
+            
+            class MockMessage:
+                def __init__(self, name, params):
+                    self.tool_calls = [MockToolCall(name, params)]
+            
+            class MockChoice:
+                def __init__(self, name, params):
+                    self.message = MockMessage(name, params)
+            
+            class MockResponse:
+                def __init__(self, name, params):
+                    self.choices = [MockChoice(name, params)]
+            
+            return MockResponse(tool_name, {'url': url}), None
+            
+        except Exception as e:
+            return None, f"Error parsing LLM response: {str(e)}"
+    
     def process_llm_response(self, response):
         """Process LLM response and execute any requested tools"""
         results = []
         
-        if self.llm_provider == 'openai':
+        if self.llm_provider == 'openai' or self.llm_provider == 'ollama':
             message = response.choices[0].message
             
             if hasattr(message, 'tool_calls') and message.tool_calls:
@@ -318,12 +505,15 @@ Be specific, actionable, and professional. Focus on business impact and practica
         self.console.print("\n[bold]Generating comprehensive analysis...[/bold]")
         analysis_report = self.generate_analysis_report(user_request, tool_results)
         
-        self.console.print(Panel(analysis_report, title="Analysis Report"))
+        if analysis_report and analysis_report != "Failed to generate analysis report":
+            self.console.print(Panel(analysis_report, title="Analysis Report"))
+        else:
+            self.console.print("[yellow]Analysis report generation timed out, but diagnostic results are available above.[/yellow]")
         
         # Save report if enabled
         if tool_results and 'result' in tool_results[0]:
             result_url = tool_results[0]['result'].get('url')
-            if result_url:
+            if result_url and analysis_report and analysis_report != "Failed to generate analysis report":
                 self.save_report(analysis_report, result_url, user_request)
 
 def main():

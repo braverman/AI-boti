@@ -8,7 +8,7 @@ class Config:
     OPENAI_API_KEY = os.getenv('OPENAI_API_KEY')
     ANTHROPIC_API_KEY = os.getenv('ANTHROPIC_API_KEY')
     
-    # Default LLM provider - can be 'openai' or 'anthropic'
+    # Default LLM provider - can be 'openai', 'anthropic', or 'ollama'
     DEFAULT_LLM_PROVIDER = os.getenv('DEFAULT_LLM_PROVIDER', 'openai')
     
     # OpenAI Configuration
@@ -20,6 +20,13 @@ class Config:
     ANTHROPIC_MODEL = os.getenv('ANTHROPIC_MODEL', 'claude-3-sonnet-20240229')
     ANTHROPIC_MAX_TOKENS = int(os.getenv('ANTHROPIC_MAX_TOKENS', '2000'))
     ANTHROPIC_TEMPERATURE = float(os.getenv('ANTHROPIC_TEMPERATURE', '0.7'))
+    
+    # Ollama Configuration (for local Docker deployment)
+    OLLAMA_BASE_URL = os.getenv('OLLAMA_BASE_URL', 'http://localhost:11434')
+    OLLAMA_MODEL = os.getenv('OLLAMA_MODEL', 'llama3.1')
+    OLLAMA_MAX_TOKENS = int(os.getenv('OLLAMA_MAX_TOKENS', '2000'))
+    OLLAMA_TEMPERATURE = float(os.getenv('OLLAMA_TEMPERATURE', '0.7'))
+    OLLAMA_TIMEOUT = int(os.getenv('OLLAMA_TIMEOUT', '300'))
     
     # Web Diagnostic Configuration
     REQUEST_TIMEOUT = int(os.getenv('REQUEST_TIMEOUT', '30'))
@@ -36,17 +43,31 @@ class Config:
         """Validate that required configuration is present"""
         errors = []
         
-        if not cls.OPENAI_API_KEY and not cls.ANTHROPIC_API_KEY:
-            errors.append("Either OPENAI_API_KEY or ANTHROPIC_API_KEY must be set")
+        if cls.DEFAULT_LLM_PROVIDER not in ['openai', 'anthropic', 'ollama']:
+            errors.append("DEFAULT_LLM_PROVIDER must be 'openai', 'anthropic', or 'ollama'")
             
-        if cls.DEFAULT_LLM_PROVIDER not in ['openai', 'anthropic']:
-            errors.append("DEFAULT_LLM_PROVIDER must be either 'openai' or 'anthropic'")
+        if cls.DEFAULT_LLM_PROVIDER == 'openai':
+            if not cls.OPENAI_API_KEY:
+                errors.append("OPENAI_API_KEY is required when using OpenAI as default provider")
             
-        if cls.DEFAULT_LLM_PROVIDER == 'openai' and not cls.OPENAI_API_KEY:
-            errors.append("OPENAI_API_KEY is required when using OpenAI as default provider")
-            
-        if cls.DEFAULT_LLM_PROVIDER == 'anthropic' and not cls.ANTHROPIC_API_KEY:
-            errors.append("ANTHROPIC_API_KEY is required when using Anthropic as default provider")
+        elif cls.DEFAULT_LLM_PROVIDER == 'anthropic':
+            if not cls.ANTHROPIC_API_KEY:
+                errors.append("ANTHROPIC_API_KEY is required when using Anthropic as default provider")
+                
+        elif cls.DEFAULT_LLM_PROVIDER == 'ollama':
+            # Test Ollama connection
+            try:
+                import requests
+                response = requests.get(f"{cls.OLLAMA_BASE_URL}/api/tags", timeout=5)
+                if response.status_code != 200:
+                    errors.append(f"Cannot connect to Ollama server at {cls.OLLAMA_BASE_URL}. Make sure Ollama is running.")
+            except Exception as e:
+                errors.append(f"Cannot reach Ollama server at {cls.OLLAMA_BASE_URL}: {str(e)}. Make sure Docker/Ollama is running.")
+        
+        # If no provider is properly configured, give helpful message
+        if (cls.DEFAULT_LLM_PROVIDER in ['openai', 'anthropic'] and 
+            not cls.OPENAI_API_KEY and not cls.ANTHROPIC_API_KEY):
+            errors.append("No LLM provider configured. Either set an API key or use 'ollama' with Docker.")
             
         return errors
     
@@ -68,6 +89,13 @@ class Config:
                 'model': cls.ANTHROPIC_MODEL,
                 'max_tokens': cls.ANTHROPIC_MAX_TOKENS,
                 'temperature': cls.ANTHROPIC_TEMPERATURE
+            }
+        elif provider == 'ollama':
+            return {
+                'base_url': cls.OLLAMA_BASE_URL,
+                'model': cls.OLLAMA_MODEL,
+                'max_tokens': cls.OLLAMA_MAX_TOKENS,
+                'temperature': cls.OLLAMA_TEMPERATURE
             }
         else:
             raise ValueError(f"Unsupported LLM provider: {provider}")
